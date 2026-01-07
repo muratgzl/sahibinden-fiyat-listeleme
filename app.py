@@ -1,7 +1,11 @@
 from flask import Flask, jsonify, request, render_template_string
 from flask_cors import CORS
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import timedelta
+import time
+import requests
+import sqlite3
+import threading
 import random
 from selenium import webdriver
 from selenium.webdriver.common.keys import Keys
@@ -37,51 +41,160 @@ def init_db():
 
 init_db()
 
-# Demo veri oluşturma fonksiyonu
-def generate_demo_listings(brand='Renault', model='Clio', year=2010, ref_price=400000):
+# Gerçek veri çekme fonksiyonu
+def get_real_listings(brand, model, year, max_km):
     """
-    Test amaçlı demo ilanlar oluşturur
+    Selenium ve BeautifulSoup kullanarak Sahibinden.com'dan gerçek verileri çeker
+    Piyasa analizi için tüm ilanları (belirli limit dahilinde) getirmeye çalışır
     """
-    cities = ['İstanbul', 'Ankara', 'İzmir', 'Bursa', 'Antalya']
-    colors = ['Beyaz', 'Gri', 'Siyah', 'Kırmızı', 'Mavi']
+    options = Options()
+    # options.add_argument('--headless')  # Görsel debug için kapattık
+    options.add_argument('--start-maximized')
+    options.add_argument('--no-sandbox')
+    options.add_argument('--disable-dev-shm-usage')
+    
+    # Bot tespiti önleme (Stealth mode)
+    options.add_argument('--disable-blink-features=AutomationControlled')
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option('useAutomationExtension', False)
+    options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36")
+    
+    # WebDriver kurulumu
+    service = Service(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=options)
+    
+    # navigator.webdriver = undefined yapalım
+    driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
     
     listings = []
     
-    # Referans fiyatın etrafında ilanlar oluştur
-    for i in range(30):
-        # Fiyat varyasyonu: bazıları ucuz, bazıları pahalı
-        price_variation = random.uniform(-0.25, 0.35)  # -25% ile +35% arası
-        price = int(ref_price * (1 + price_variation))
+    try:
+        # 1. Önce anasayfaya git
+        print("Anasayfaya gidiliyor...")
+        driver.get("https://www.sahibinden.com")
+        time.sleep(5)
         
-        # KM varyasyonu
-        km = random.randint(30000, 120000)
+        # Pop-up kapatma denemesi
+        try:
+            # Yaygın çerez/popup kapatma butonları
+            bs = driver.find_elements(By.XPATH, "//button[contains(text(), 'Kabul Et') or contains(text(), 'Tamam') or @id='onetrust-accept-btn-handler']")
+            for b in bs:
+                if b.is_displayed():
+                    b.click()
+                    time.sleep(1)
+        except:
+            pass
+
+        # 3. Arama kutusunu bul ve sorguyu yaz
+        try:
+            # Arama kutusunu bekle
+            search_box = WebDriverWait(driver, 15).until(
+                EC.element_to_be_clickable((By.ID, "searchText"))
+            )
+            
+            # İnsan gibi yazma
+            query = f"{brand} {model} {year}"
+            print(f"Aranan terim yazılıyor: {query}")
+            
+            search_box.clear()
+            for char in query:
+                search_box.send_keys(char)
+                time.sleep(random.uniform(0.1, 0.3)) # Tuşlar arası bekleme
+            
+            time.sleep(1)
+            search_box.send_keys(Keys.RETURN)
+            
+            print("Enter tuşuna basıldı, sonuçlar bekleniyor...")
+            
+        except Exception as e:
+            print(f"❌ ARAMA KUTUSU HATASI: {e}")
+            print("Lütfen açılan pencerede arama işlemini ELLE yapınız.")
+            # Hata olsa bile kapanmasın, kullanıcının yapmasını beklesin
+            time.sleep(5)
+
+        # Login veya Captcha kontrolü
+        time.sleep(5)
+        if "login" in driver.current_url or "challenge" in driver.current_url:
+             print("⚠️ Doğrulama ekranı tespit edildi! Lütfen müdahale edin.")
+             # Kullanıcıya süre tanı (60 sn)
+             for i in range(60):
+                 if "login" not in driver.current_url and "challenge" not in driver.current_url:
+                     break
+                 time.sleep(1)
+
+        # Sayfanın yüklenmesini bekle
+        WebDriverWait(driver, 30).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "tr.searchResultsItem"))
+        )
         
-        # Şehir ve renk
-        city = random.choice(cities)
-        color = random.choice(colors)
+        # HTML içeriğini al ve parse et
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(driver.page_source, 'html.parser')
         
-        listing = {
-            'id': f'demo_{i+1}',
-            'title': f'{year} Model {brand} {model} {color}',
-            'brand': brand,
-            'model': model,
-            'year': year,
-            'km': km,
-            'price': price,
-            'city': city,
-            'url': f'https://www.sahibinden.com/ilan/vasita-otomobil-{brand.lower()}-{model.lower()}-demo-{i+1}',
-            'date_added': (datetime.now() - timedelta(days=random.randint(0, 30))).isoformat()
-        }
+        # İlanları bul
+        items = soup.select('tr.searchResultsItem[data-id]')
         
-        listings.append(listing)
-    
+        for item in items:
+            try:
+                # Başlık
+                title_elem = item.select_one('td.searchResultsTitleValue a.classifiedTitle')
+                title = title_elem.text.strip() if title_elem else "Başlık Yok"
+                listing_url = f"https://www.sahibinden.com{title_elem['href']}" if title_elem else "#"
+                
+                # Fiyat
+                price_elem = item.select_one('td.searchResultsPriceValue div.classified-price-container span')
+                price_text = price_elem.text.strip().split(' ')[0].replace('.', '') if price_elem else "0"
+                price = int(price_text) if price_text.isdigit() else 0
+                
+                # KM, Yıl, Renk
+                attrs = item.select('td.searchResultsAttributeValue')
+                
+                listing_year = 0
+                listing_km = 0
+                
+                if len(attrs) >= 2:
+                    listing_year = int(attrs[0].text.strip())
+                    km_text = attrs[1].text.strip().replace('.', '').replace(' ', '')
+                    listing_km = int(km_text) if km_text.isdigit() else 0
+                
+                # Şehir
+                city_elem = item.select_one('td.searchResultsLocationValue')
+                city = city_elem.text.strip().replace('\n', ' ').replace('  ', ' ') if city_elem else "Belirsiz"
+                
+                # Tarih
+                date_elem = item.select_one('td.searchResultsDateValue')
+                date_added = date_elem.text.strip().replace('\n', ' ') if date_elem else "Bilinmiyor"
+                
+                # KM Filtresi ve Veri Ekleme
+                if listing_km <= max_km:
+                    listings.append({
+                        'id': item.get('data-id'),
+                        'title': title,
+                        'brand': brand,
+                        'model': model,
+                        'year': listing_year,
+                        'km': listing_km,
+                        'price': price,
+                        'city': city,
+                        'url': listing_url,
+                        'date_added': date_added
+                    })
+                    
+            except Exception as e:
+                print(f"İlan ayrıştırma hatası: {e}")
+                continue
+                
+    except Exception as e:
+        print(f"Scraping hatası: {e}")
+    finally:
+        driver.quit()
+        
     return listings
 
-# Veritabanına kaydetme
+# Veritabanına kaydetme (Değişiklik yok, aynı kalabilir)
 def save_listings(listings):
     conn = sqlite3.connect('listings.db')
     c = conn.cursor()
-    
     for listing in listings:
         try:
             c.execute('''INSERT OR REPLACE INTO vehicles 
@@ -92,11 +205,8 @@ def save_listings(listings):
                       listing['url'], listing['date_added']))
         except Exception as e:
             print(f"Veritabanı hatası: {e}")
-    
     conn.commit()
     conn.close()
-
-# API Endpoints
 
 @app.route('/')
 def home():
@@ -106,128 +216,115 @@ def home():
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Sahibinden Fiyat Takip - Demo</title>
+        <title>Sahibinden Akıllı Piyasa Analizi</title>
         <style>
             * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f5f5f5; }
+            body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f0f2f5; }
             .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
-            .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                     color: white; padding: 30px; border-radius: 10px; margin-bottom: 30px; }
-            .demo-badge { 
-                display: inline-block; 
-                background: rgba(255,255,255,0.2); 
-                padding: 5px 15px; 
-                border-radius: 20px; 
-                font-size: 14px; 
-                margin-top: 10px; 
+            .header { background: linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%); 
+                     color: white; padding: 40px; border-radius: 15px; margin-bottom: 30px; text-align: center; }
+            .search-box { background: white; padding: 30px; border-radius: 15px; 
+                         box-shadow: 0 4px 20px rgba(0,0,0,0.08); margin-bottom: 20px; }
+            .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; }
+            .form-group { margin-bottom: 10px; }
+            label { display: block; margin-bottom: 8px; font-weight: 600; color: #444; }
+            input { width: 100%; padding: 12px; border: 2px solid #eee; 
+                           border-radius: 8px; font-size: 15px; transition: border 0.3s; }
+            input:focus { border-color: #2c5364; outline: none; }
+            button { background: #2c5364; color: white; padding: 15px 30px; 
+                    border: none; border-radius: 8px; cursor: pointer; font-size: 16px; font-weight: bold;
+                    width: 100%; margin-top: 20px; transition: background 0.3s, transform 0.2s; }
+            button:hover { background: #203a43; transform: translateY(-2px); }
+            
+            .results { background: white; padding: 25px; border-radius: 15px; 
+                      box-shadow: 0 4px 20px rgba(0,0,0,0.08); display: none; }
+            
+            .market-summary {
+                background: linear-gradient(to right, #f8f9fa, #e9ecef);
+                padding: 20px;
+                border-radius: 10px;
+                margin-bottom: 25px;
+                border-left: 5px solid #2c5364;
             }
-            .search-box { background: white; padding: 25px; border-radius: 10px; 
-                         box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-bottom: 20px; }
-            .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; }
-            .form-group { margin-bottom: 15px; }
-            label { display: block; margin-bottom: 5px; font-weight: 600; color: #333; }
-            input, select { width: 100%; padding: 12px; border: 1px solid #ddd; 
-                           border-radius: 5px; font-size: 14px; }
-            button { background: #667eea; color: white; padding: 12px 30px; 
-                    border: none; border-radius: 5px; cursor: pointer; font-size: 16px; 
-                    width: 100%; margin-top: 10px; }
-            button:hover { background: #5568d3; }
-            .results { background: white; padding: 20px; border-radius: 10px; 
-                      box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-            .listing-card { border: 1px solid #e0e0e0; padding: 15px; margin: 10px 0; 
-                           border-radius: 8px; transition: all 0.2s; }
-            .listing-card:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-            .price { font-size: 24px; font-weight: bold; color: #667eea; margin: 10px 0; }
-            .below-average { background: linear-gradient(to right, #e8f5e9 0%, #ffffff 100%); 
-                            border-left: 4px solid #4caf50; }
-            .savings { 
-                background: #4caf50; 
-                color: white; 
-                padding: 5px 10px; 
-                border-radius: 5px; 
-                display: inline-block; 
-                font-size: 14px; 
-                font-weight: bold; 
+            .market-price {
+                font-size: 32px;
+                font-weight: 800;
+                color: #2c5364;
             }
-            .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); 
-                    gap: 20px; margin: 20px 0; }
-            .stat-card { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-                        color: white; padding: 20px; border-radius: 8px; text-align: center; }
-            .stat-value { font-size: 36px; font-weight: bold; margin: 10px 0; }
-            .stat-label { font-size: 14px; opacity: 0.9; }
-            .loading { display: none; text-align: center; padding: 20px; }
-            .spinner { border: 4px solid #f3f3f3; border-top: 4px solid #667eea; 
-                      border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; 
-                      margin: 20px auto; }
+            
+            .listing-card { border: 1px solid #eee; padding: 20px; margin: 15px 0; 
+                           border-radius: 10px; transition: all 0.2s; background: white; }
+            .listing-card:hover { transform: translateY(-3px); box-shadow: 0 5px 15px rgba(0,0,0,0.1); }
+            .listing-header { display: flex; justify-content: space-between; align-items: start; margin-bottom: 10px; }
+            .listing-title { font-size: 18px; font-weight: bold; color: #333; margin: 0; }
+            .price { font-size: 24px; font-weight: 700; color: #2c5364; }
+            
+            .deal-badge { 
+                background: #27ae60; color: white; padding: 4px 10px; 
+                border-radius: 4px; font-size: 13px; font-weight: bold; margin-left: 10px;
+                vertical-align: middle;
+            }
+            
+            .listing-details { font-size: 14px; color: #666; display: flex; gap: 15px; margin-top: 5px; }
+            .listing-details span { background: #f8f9fa; padding: 5px 10px; border-radius: 5px; }
+            
+            .loading { display: none; text-align: center; padding: 40px; }
+            .spinner { border: 4px solid #f3f3f3; border-top: 4px solid #2c5364; 
+                      border-radius: 50%; width: 50px; height: 50px; animation: spin 1s linear infinite; 
+                      margin: 0 auto 20px; }
             @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-            .info-box { 
-                background: #fff3cd; 
-                border-left: 4px solid #ffc107; 
-                padding: 15px; 
-                margin-bottom: 20px; 
-                border-radius: 5px; 
+            
+            a.view-btn { 
+                display: inline-block; text-decoration: none; color: #2c5364; 
+                font-weight: 600; margin-top: 15px; border-bottom: 2px solid transparent; 
+                transition: border 0.2s;
             }
-            .listing-details { font-size: 14px; color: #666; margin: 10px 0; }
-            .listing-details span { margin-right: 15px; }
-            a { color: #667eea; text-decoration: none; font-weight: 600; }
-            a:hover { text-decoration: underline; }
+            a.view-btn:hover { border-bottom-color: #2c5364; }
         </style>
     </head>
     <body>
         <div class="container">
             <div class="header">
-                <h1>🚗 Sahibinden Fiyat Takip Sistemi</h1>
-                <p>Piyasa ortalamasının altındaki ilanları bulun!</p>
-                <span class="demo-badge">📊 DEMO MODU - Test Verileri Kullanılıyor</span>
-            </div>
-            
-            <div class="info-box">
-                <strong>ℹ️ Demo Modu:</strong> Bu sürüm test verileri ile çalışmaktadır. 
-                Gerçek Sahibinden.com verilerini çekmek için Selenium veya API entegrasyonu gereklidir.
-                Şu an rastgele oluşturulmuş 30 ilan üzerinden analiz yapılmaktadır.
+                <h1>� Sahibinden Akıllı Piyasa Analizi</h1>
+                <p>Otomatik piyasa fiyatı hesaplama ve fırsat yakalama</p>
             </div>
             
             <div class="search-box">
-                <h2>🔍 Arama Kriterleri</h2>
                 <div class="form-grid">
                     <div class="form-group">
-                        <label>Marka:</label>
+                        <label>Marka</label>
                         <input type="text" id="brand" placeholder="Örn: Renault" value="Renault">
                     </div>
                     <div class="form-group">
-                        <label>Model:</label>
+                        <label>Model</label>
                         <input type="text" id="model" placeholder="Örn: Clio" value="Clio">
                     </div>
                     <div class="form-group">
-                        <label>Yıl:</label>
-                        <input type="number" id="year" placeholder="Örn: 2010" value="2010">
+                        <label>Yıl</label>
+                        <input type="number" id="year" placeholder="Örn: 2015" value="2015">
                     </div>
                     <div class="form-group">
-                        <label>Maksimum KM:</label>
-                        <input type="number" id="maxKm" placeholder="Örn: 60000" value="80000">
-                    </div>
-                    <div class="form-group">
-                        <label>Referans Fiyat (TL):</label>
-                        <input type="number" id="refPrice" placeholder="Örn: 400000" value="400000">
+                        <label>Maksimum KM</label>
+                        <input type="number" id="maxKm" placeholder="Örn: 100000" value="100000">
                     </div>
                 </div>
-                <button onclick="searchListings()">🔍 Analiz Et ve Uygun İlanları Göster</button>
+                <button onclick="analyzeMarket()">� Piyasayı Analiz Et</button>
             </div>
             
             <div class="loading" id="loading">
                 <div class="spinner"></div>
-                <p>İlanlar oluşturuluyor ve analiz ediliyor...</p>
+                <h3>Piyasa Verileri Toplanıyor...</h3>
+                <p>Bu işlem sırasında açılan pencerede gerekirse <strong>Login</strong> veya <strong>Captcha</strong> işlemlerini yapınız.</p>
             </div>
             
-            <div class="results" id="results" style="display: none;">
-                <h2>📊 Analiz Sonuçları</h2>
-                <div class="stats" id="stats"></div>
+            <div class="results" id="results">
+                <div id="marketSummary" class="market-summary"></div>
                 <div id="listings"></div>
             </div>
         </div>
         
         <script>
-            async function searchListings() {
+            async function analyzeMarket() {
                 const loading = document.getElementById('loading');
                 const results = document.getElementById('results');
                 
@@ -238,12 +335,10 @@ def home():
                     brand: document.getElementById('brand').value,
                     model: document.getElementById('model').value,
                     year: parseInt(document.getElementById('year').value),
-                    maxKm: parseInt(document.getElementById('maxKm').value),
-                    refPrice: parseInt(document.getElementById('refPrice').value)
+                    maxKm: parseInt(document.getElementById('maxKm').value)
                 };
                 
                 try {
-                    // Demo ilanları oluştur ve analiz et
                     const response = await fetch('/api/analyze', {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
@@ -251,81 +346,65 @@ def home():
                     });
                     
                     const data = await response.json();
-                    displayResults(data, params);
+                    displayResults(data);
                 } catch (error) {
-                    alert('Bir hata oluştu: ' + error.message);
+                    alert('Hata: ' + error.message);
                 } finally {
                     loading.style.display = 'none';
                 }
             }
             
-            function displayResults(data, params) {
+            function displayResults(data) {
                 const results = document.getElementById('results');
-                const stats = document.getElementById('stats');
+                const marketSummary = document.getElementById('marketSummary');
                 const listings = document.getElementById('listings');
                 
                 results.style.display = 'block';
                 
-                // İstatistikler
-                stats.innerHTML = `
-                    <div class="stat-card">
-                        <div class="stat-label">Toplam İlan</div>
-                        <div class="stat-value">${data.total_listings}</div>
+                // Piyasa Özeti
+                marketSummary.innerHTML = `
+                    <div style="font-size: 14px; color: #666;">ANALİZ EDİLEN İLAN SAYISI: <strong>${data.total_listings}</strong></div>
+                    <div style="margin-top: 10px;">
+                        <span style="font-size: 16px; color: #444;">HESAPLANAN ORTALAMA PİYASA:</span><br>
+                        <span class="market-price">${data.average_price.toLocaleString('tr-TR')} ₺</span>
                     </div>
-                    <div class="stat-card">
-                        <div class="stat-label">Uygun İlan</div>
-                        <div class="stat-value">${data.below_average_count}</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-label">Ortalama Fiyat</div>
-                        <div class="stat-value">${data.average_price.toLocaleString('tr-TR')} ₺</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-label">En Ucuz İlan</div>
-                        <div class="stat-value">${data.min_price.toLocaleString('tr-TR')} ₺</div>
+                    <div style="margin-top: 15px; font-size: 14px;">
+                        En Düşük: <strong>${data.min_price.toLocaleString('tr-TR')} ₺</strong> | 
+                        Fırsat İlanı: <strong>${data.below_average_count} adet</strong>
                     </div>
                 `;
                 
                 // İlanlar
-                listings.innerHTML = '<h3 style="margin: 20px 0;">💰 Referans Fiyatın Altındaki İlanlar</h3>';
+                listings.innerHTML = '<h3 style="margin: 20px 0; color: #2c5364;">� Piyasa Altındaki Fırsatlar</h3>';
                 
                 if (data.below_average_listings.length === 0) {
-                    listings.innerHTML += '<p style="text-align: center; padding: 40px; color: #999;">Kriterlere uygun ilan bulunamadı. Referans fiyatı artırmayı deneyin.</p>';
+                    listings.innerHTML += '<p style="padding: 20px; color: #666;">Tüm ilanlar ortalamanın üzerinde veya veri yetersiz.</p>';
                 } else {
-                    data.below_average_listings.forEach((listing, index) => {
-                        const savings = params.refPrice - listing.price;
-                        const savingsPercent = ((savings / params.refPrice) * 100).toFixed(1);
+                    data.below_average_listings.forEach(listing => {
+                        const savings = data.average_price - listing.price;
+                        const savingsPercent = ((savings / data.average_price) * 100).toFixed(1);
                         
-                        const card = document.createElement('div');
-                        card.className = 'listing-card below-average';
-                        card.innerHTML = `
-                            <div style="display: flex; justify-content: space-between; align-items: start;">
-                                <div>
-                                    <h3 style="margin-bottom: 5px;">🚗 ${listing.title}</h3>
-                                    <div class="listing-details">
-                                        <span>📅 ${listing.year}</span>
-                                        <span>🛣️ ${listing.km.toLocaleString('tr-TR')} KM</span>
-                                        <span>📍 ${listing.city}</span>
-                                    </div>
-                                </div>
-                                <div style="text-align: right;">
+                        listings.innerHTML += `
+                            <div class="listing-card">
+                                <div class="listing-header">
+                                    <h4 class="listing-title">${listing.title} <span class="deal-badge">%${savingsPercent} Fırsat</span></h4>
                                     <div class="price">${listing.price.toLocaleString('tr-TR')} ₺</div>
-                                    <span class="savings">%${savingsPercent} ucuz - ${savings.toLocaleString('tr-TR')} ₺ tasarruf</span>
                                 </div>
-                            </div>
-                            <div style="margin-top: 15px; padding-top: 15px; border-top: 1px solid #e0e0e0;">
-                                <a href="${listing.url}" target="_blank">İlanı Görüntüle →</a>
+                                <div class="listing-details">
+                                    <span>📅 ${listing.year}</span>
+                                    <span>🛣️ ${listing.km.toLocaleString('tr-TR')} KM</span>
+                                    <span>📍 ${listing.city}</span>
+                                    <span>🕒 ${listing.date_added}</span>
+                                </div>
+                                <div style="margin-top: 15px; font-size: 14px; color: #27ae60;">
+                                    <strong>${savings.toLocaleString('tr-TR')} ₺</strong> piyasa altı
+                                </div>
+                                <a href="${listing.url}" target="_blank" class="view-btn">İlanı İncele →</a>
                             </div>
                         `;
-                        listings.appendChild(card);
                     });
                 }
             }
-            
-            // Sayfa yüklendiğinde otomatik arama yap
-            window.onload = () => {
-                setTimeout(() => searchListings(), 500);
-            };
         </script>
     </body>
     </html>
@@ -336,22 +415,18 @@ def home():
 def analyze():
     data = request.json
     
-    # Demo ilanları oluştur
     brand = data.get('brand', 'Renault')
     model = data.get('model', 'Clio')
-    year = data.get('year', 2010)
-    ref_price = data.get('refPrice', 400000)
+    year = data.get('year', 2015)
     max_km = data.get('maxKm', 100000)
     
-    listings = generate_demo_listings(brand, model, year, ref_price)
+    # 1. Tüm ilanları çek (Fiyat limiti olmadan)
+    listings = get_real_listings(brand, model, year, max_km)
     
-    # KM filtrelemesi
-    filtered_listings = [l for l in listings if l['km'] <= max_km]
+    # 2. Veritabanına kaydet
+    save_listings(listings)
     
-    # Veritabanına kaydet
-    save_listings(filtered_listings)
-    
-    if not filtered_listings:
+    if not listings:
         return jsonify({
             'total_listings': 0,
             'average_price': 0,
@@ -360,17 +435,22 @@ def analyze():
             'below_average_listings': []
         })
     
-    # Fiyat analizi
-    prices = [l['price'] for l in filtered_listings]
-    avg_price = sum(prices) // len(prices)
+    # 3. İstatistiksel Hesaplamalar
+    prices = [l['price'] for l in listings if l['price'] > 0]
+    
+    if not prices:
+         return jsonify({'total_listings': 0, 'average_price': 0, 'min_price': 0, 'below_average_count': 0, 'below_average_listings': []})
+
+    # Basit ortalama
+    avg_price = int(sum(prices) / len(prices))
     min_price = min(prices)
     
-    # Referans fiyatın altındaki ilanlar
-    below_avg = [l for l in filtered_listings if l['price'] < ref_price]
+    # 4. Ortalamanın altındakileri bul
+    below_avg = [l for l in listings if l['price'] > 0 and l['price'] < avg_price]
     below_avg.sort(key=lambda x: x['price'])
     
     return jsonify({
-        'total_listings': len(filtered_listings),
+        'total_listings': len(listings),
         'average_price': avg_price,
         'min_price': min_price,
         'below_average_count': len(below_avg),
@@ -380,5 +460,4 @@ def analyze():
 if __name__ == '__main__':
     print("🚀 Sunucu başlatılıyor...")
     print("📱 Tarayıcınızda http://localhost:5000 adresini açın")
-    print("📊 Demo modu: Test verileri ile çalışıyor")
     app.run(debug=True, port=5000)
